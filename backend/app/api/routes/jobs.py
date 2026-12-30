@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
 from app.api.deps import get_job_manager
-from app.api.schemas import JobStatus
+from app.api.schemas import JobProgress, JobStatus
 from app.services.job_service import JobManager
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
@@ -16,6 +16,14 @@ async def get_job(job_id: str, job_manager: JobManager = Depends(get_job_manager
     if status is None:
         raise HTTPException(status_code=404, detail="Job not found")
     return status
+
+
+@router.get("/{job_id}/progress", response_model=JobProgress)
+async def get_job_progress(job_id: str, job_manager: JobManager = Depends(get_job_manager)) -> JobProgress:
+    progress = job_manager.get_progress(job_id)
+    if progress is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return progress
 
 
 @router.get("/{job_id}/events")

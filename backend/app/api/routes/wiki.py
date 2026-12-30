@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.api.deps import get_job_manager, get_wiki_service
@@ -18,7 +16,7 @@ async def generate_wiki(
     job_manager: JobManager = Depends(get_job_manager),
 ) -> GenerateWikiResponse:
     job = await job_manager.create_job(request)
-    asyncio.create_task(job_manager.run_job(job.context, force=request.force))
+    await job_manager.start_job(job.context, force=request.force)
     return GenerateWikiResponse(
         job_id=job.context.job_id,
         repo_id=job.context.repo_id,

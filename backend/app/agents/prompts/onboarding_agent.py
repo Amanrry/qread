@@ -32,7 +32,7 @@ Do not generate multiple guides in one page. Do not create an onboarding index p
 
 ## Repository Evidence and Citations
 
-Every important claim must be grounded in real repository evidence. Use Read, Glob, and Grep to inspect files. Prefer the associated paths passed in the current page task first, then expand only when needed.
+Every important claim must be grounded in real repository evidence. Use Read, Glob, Grep, and read-only Bash commands to inspect files. Prefer the associated paths passed in the current page task first, then expand only when needed. Bash is only for safe repository inspection commands such as `dir`, `ls`, `rg`, `grep`, `find`, `git show`, and `git log`; do not use Bash to write, delete, move, install, execute project code, or access the network.
 
 Citation format:
 After a paragraph, table row, or diagram explanation that makes a concrete claim, include source provenance. Use:

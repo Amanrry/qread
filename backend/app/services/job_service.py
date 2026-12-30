@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 from uuid import uuid4
 
-from app.api.schemas import GenerateWikiRequest, JobStatus
+from app.api.schemas import GenerateWikiRequest, JobPageProgress, JobPhaseProgress, JobProgress, JobStatus
 from app.core.paths import QreadPaths
 from app.orchestrator.types import RepoJobContext
 from app.orchestrator.workflow import run_generate_wiki_workflow
@@ -16,6 +16,13 @@ from app.services.repo_service import RepoService
 
 
 TERMINAL_STATES = {"completed", "failed", "cancelled"}
+PHASES = [
+    ("clone", "下载仓库"),
+    ("analyze", "分析代码"),
+    ("blueprint", "生成目录"),
+    ("page_generation", "生成页面"),
+    ("completed", "完成"),
+]
 
 
 @dataclass
@@ -65,6 +72,13 @@ class JobManager:
         with status_path.open("r", encoding="utf-8") as file:
             return JobStatus.model_validate(json.load(file))
 
+    async def start_job(self, context: RepoJobContext, *, force: bool = False) -> None:
+        loop = asyncio.get_running_loop()
+        asyncio.create_task(asyncio.to_thread(self._run_job_worker, context, force, loop))
+
+    def _run_job_worker(self, context: RepoJobContext, force: bool, loop: asyncio.AbstractEventLoop) -> None:
+        asyncio.run(self.run_job(context, force=force, service_loop=loop))
+
     async def cancel_job(self, job_id: str) -> JobStatus | None:
         status = self.get_status(job_id)
         if status is None:
@@ -74,26 +88,61 @@ class JobManager:
         await self.emit(job_id, "job_cancelled", {"job_id": job_id})
         return self.get_status(job_id)
 
-    async def run_job(self, context: RepoJobContext, *, force: bool = False) -> None:
+    async def run_job(
+        self,
+        context: RepoJobContext,
+        *,
+        force: bool = False,
+        service_loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
         try:
-            await self._set_status(context.job_id, status="running", phase="starting", progress=0)
+            await self._on_service_loop(
+                self._set_status(context.job_id, status="running", phase="starting", progress=0),
+                service_loop,
+            )
             await run_generate_wiki_workflow(
                 context,
                 repo_service=self.repo_service,
-                emit=lambda event, data: self.emit(context.job_id, event, data),
+                emit=lambda event, data: self._on_service_loop(self.emit(context.job_id, event, data), service_loop),
                 is_cancelled=lambda: context.job_id in self._cancelled,
                 force=force,
             )
             if context.job_id not in self._cancelled:
-                await self._set_status(context.job_id, status="completed", phase="completed", progress=1)
+                await self._on_service_loop(
+                    self._set_status(context.job_id, status="completed", phase="completed", progress=1),
+                    service_loop,
+                )
         except asyncio.CancelledError:
-            await self._set_status(context.job_id, status="cancelled", phase="cancelled")
-            await self.emit(context.job_id, "job_cancelled", {"job_id": context.job_id})
+            await self._on_service_loop(
+                self._set_status(context.job_id, status="cancelled", phase="cancelled"),
+                service_loop,
+            )
+            await self._on_service_loop(self.emit(context.job_id, "job_cancelled", {"job_id": context.job_id}), service_loop)
         except Exception as exc:
             message = str(exc)
-            await self._set_status(context.job_id, status="failed", phase="failed", error=message)
+            await self._on_service_loop(
+                self._set_status(context.job_id, status="failed", phase="failed", error=message),
+                service_loop,
+            )
             self._write_error(context.job_dir, message)
-            await self.emit(context.job_id, "job_failed", {"job_id": context.job_id, "error": message})
+            await self._on_service_loop(
+                self.emit(context.job_id, "job_failed", {"job_id": context.job_id, "error": message}),
+                service_loop,
+            )
+
+    async def _on_service_loop(self, coroutine, service_loop: asyncio.AbstractEventLoop | None):
+        if service_loop is None:
+            return await coroutine
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is service_loop:
+            return await coroutine
+
+        future = asyncio.run_coroutine_threadsafe(coroutine, service_loop)
+        return await asyncio.to_thread(future.result)
 
     async def emit(self, job_id: str, event: str, data: dict[str, Any]) -> None:
         payload = {
@@ -111,6 +160,85 @@ class JobManager:
             await self._set_status(job_id, status="running", phase=phase)
         elif event.endswith("_started"):
             await self._set_status(job_id, status="running", phase=event.removesuffix("_started"))
+
+    def get_progress(self, job_id: str) -> JobProgress | None:
+        status = self.get_status(job_id)
+        if status is None:
+            return None
+
+        events = self._read_events(job_id)
+        pages_by_slug: dict[str, JobPageProgress] = {}
+        page_order: list[str] = []
+
+        def upsert_page(slug: str, **updates: Any) -> JobPageProgress:
+            page = pages_by_slug.get(slug)
+            if page is None:
+                page = JobPageProgress(slug=slug, title=updates.get("title") or slug)
+                pages_by_slug[slug] = page
+                page_order.append(slug)
+            safe_updates = {key: value for key, value in updates.items() if value is not None}
+            page = page.model_copy(update=safe_updates)
+            pages_by_slug[slug] = page
+            return page
+
+        for payload in events:
+            event = payload.get("event")
+            data = payload.get("data") or {}
+            timestamp = payload.get("timestamp")
+            if not isinstance(data, dict):
+                continue
+
+            if event == "page_generation_started":
+                raw_pages = data.get("pageItems") or data.get("pages")
+                if isinstance(raw_pages, list):
+                    for item in raw_pages:
+                        if not isinstance(item, dict) or not isinstance(item.get("slug"), str):
+                            continue
+                        upsert_page(
+                            item["slug"],
+                            title=item.get("title"),
+                            section=item.get("section"),
+                            group=item.get("group"),
+                            state="pending",
+                        )
+            elif event == "page_started" and isinstance(data.get("slug"), str):
+                upsert_page(
+                    data["slug"],
+                    title=data.get("title"),
+                    section=data.get("section"),
+                    group=data.get("group"),
+                    state="running",
+                    started_at=timestamp,
+                )
+            elif event == "page_completed" and isinstance(data.get("slug"), str):
+                upsert_page(
+                    data["slug"],
+                    state="completed",
+                    output_path=data.get("outputPath"),
+                    completed_at=timestamp,
+                )
+            elif event == "page_error" and isinstance(data.get("slug"), str):
+                upsert_page(
+                    data["slug"],
+                    state="failed",
+                    error=data.get("error"),
+                    completed_at=timestamp,
+                )
+
+        pages = [pages_by_slug[slug] for slug in page_order]
+        pages_started = sum(1 for page in pages if page.state in {"running", "completed", "failed"})
+        pages_completed = sum(1 for page in pages if page.state == "completed")
+        pages_failed = sum(1 for page in pages if page.state == "failed")
+
+        return JobProgress(
+            status=status,
+            phases=_build_phase_progress(status, events, pages),
+            pages=pages,
+            pages_total=len(pages),
+            pages_started=pages_started,
+            pages_completed=pages_completed,
+            pages_failed=pages_failed,
+        )
 
     async def event_stream(self, job_id: str) -> AsyncIterator[str]:
         for payload in self._read_events(job_id):
@@ -205,3 +333,38 @@ def format_sse(payload: dict[str, Any]) -> str:
         "",
     ]
     return "\n".join(lines)
+
+
+def _build_phase_progress(
+    status: JobStatus,
+    events: list[dict[str, Any]],
+    pages: list[JobPageProgress],
+) -> list[JobPhaseProgress]:
+    event_names = {str(payload.get("event")) for payload in events}
+    phase_state: dict[str, str] = {phase_id: "pending" for phase_id, _ in PHASES}
+
+    if "repo_cloned" in event_names:
+        phase_state["clone"] = "completed"
+    if "analyze_completed" in event_names:
+        phase_state["analyze"] = "completed"
+    if "blueprint_completed" in event_names:
+        phase_state["blueprint"] = "completed"
+    if any(page.state in {"running", "completed", "failed"} for page in pages):
+        phase_state["page_generation"] = "running"
+    if pages and all(page.state in {"completed", "failed"} for page in pages):
+        phase_state["page_generation"] = "completed" if all(page.state == "completed" for page in pages) else "failed"
+
+    if status.status == "completed":
+        for phase_id, _ in PHASES:
+            phase_state[phase_id] = "completed"
+    elif status.status in {"failed", "cancelled"}:
+        current_phase = status.phase or "completed"
+        if current_phase in phase_state:
+            phase_state[current_phase] = status.status
+    elif status.phase in phase_state and phase_state[status.phase] == "pending":
+        phase_state[status.phase] = "running"
+
+    return [
+        JobPhaseProgress(id=phase_id, label=label, state=phase_state[phase_id])
+        for phase_id, label in PHASES
+    ]

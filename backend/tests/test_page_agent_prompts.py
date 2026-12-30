@@ -35,6 +35,9 @@ def test_normal_page_keeps_standard_page_prompt() -> None:
     )
 
     assert not is_onboarding_page(page)
-    prompt = build_page_prompt(page)
-    assert "top open-source architect and Codebase Navigator" in prompt
+    prompt = build_page_prompt(page, [page.model_dump()], doc_language="zh")
+    assert "technical documentation architect with code archaeology expertise" in prompt
+    assert "[项目概览](1-project-overview) [You are currently here]" in prompt
+    assert "Do not wrap the Markdown in `<blog>` tags" in prompt
+    assert 'slug`: "1-project-overview"' in prompt
     assert "Qread Wiki Onboarding Guide Generator" not in prompt

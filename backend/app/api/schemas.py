@@ -19,6 +19,7 @@ class GenerateWikiResponse(BaseModel):
 
 
 JobState = Literal["pending", "running", "completed", "failed", "cancelled"]
+ProgressState = Literal["pending", "running", "completed", "failed", "cancelled"]
 
 
 class JobStatus(BaseModel):
@@ -30,6 +31,34 @@ class JobStatus(BaseModel):
     error: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class JobPhaseProgress(BaseModel):
+    id: str
+    label: str
+    state: ProgressState = "pending"
+
+
+class JobPageProgress(BaseModel):
+    slug: str
+    title: str
+    section: str | None = None
+    group: str | None = None
+    state: ProgressState = "pending"
+    output_path: str | None = None
+    error: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+
+
+class JobProgress(BaseModel):
+    status: JobStatus
+    phases: list[JobPhaseProgress]
+    pages: list[JobPageProgress] = Field(default_factory=list)
+    pages_total: int = 0
+    pages_started: int = 0
+    pages_completed: int = 0
+    pages_failed: int = 0
 
 
 class WikiPage(BaseModel):

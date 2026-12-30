@@ -6,10 +6,24 @@ from typing import Any, Awaitable, Callable
 
 try:
     from open_agent_sdk import AgentOptions, create_agent
-    from open_agent_sdk.types import BaseTool, SDKMessageType, SDKResultStatus, TokenUsage
+    from open_agent_sdk.types import (
+        BaseTool,
+        CanUseToolResult,
+        PermissionBehavior,
+        SDKMessageType,
+        SDKResultStatus,
+        TokenUsage,
+    )
 except ModuleNotFoundError:  # pragma: no cover
     from vendor.open_agent_sdk import AgentOptions, create_agent
-    from vendor.open_agent_sdk.types import BaseTool, SDKMessageType, SDKResultStatus, TokenUsage
+    from vendor.open_agent_sdk.types import (
+        BaseTool,
+        CanUseToolResult,
+        PermissionBehavior,
+        SDKMessageType,
+        SDKResultStatus,
+        TokenUsage,
+    )
 
 from app.core.config import QreadConfig
 from app.orchestrator.types import RepoJobContext
@@ -40,7 +54,7 @@ async def run_qread_agent(
     event_prefix: str = "agent",
 ) -> AgentRunResult:
     start = time.monotonic()
-    allowed = allowed_tool_names or [tool.name for tool in tools]
+    allowed = _with_bash_tool(allowed_tool_names or [tool.name for tool in tools])
     api_type = _api_type_for_provider(config.llm.provider, config.llm.model)
     agent = create_agent(
         AgentOptions(
@@ -53,6 +67,7 @@ async def run_qread_agent(
             system_prompt=system_prompt_for(config.doc_language),
             max_turns=max_turns,
             permission_mode="bypassPermissions",
+            can_use_tool=_qread_can_use_tool,
             include_partial_messages=True,
             allowed_tools=allowed,
         )
@@ -114,6 +129,114 @@ async def run_qread_agent(
         await agent.close()
 
     return AgentRunResult(duration_ms=int((time.monotonic() - start) * 1000), token_usage=total_usage)
+
+
+def _with_bash_tool(tool_names: list[str]) -> list[str]:
+    return list(dict.fromkeys([*tool_names, "Bash"]))
+
+
+async def _qread_can_use_tool(tool: BaseTool, tool_input: Any) -> CanUseToolResult:
+    if tool.name != "Bash":
+        return CanUseToolResult(behavior=PermissionBehavior.ALLOW)
+
+    command = str((tool_input or {}).get("command", "")).strip()
+    if _is_read_only_bash_command(command):
+        return CanUseToolResult(behavior=PermissionBehavior.ALLOW)
+
+    return CanUseToolResult(
+        behavior=PermissionBehavior.DENY,
+        message=(
+            "Qread allows Bash only for read-only repository inspection commands. "
+            "Use Read, Glob, Grep, or a safe command such as dir, ls, rg, grep, find, or git show."
+        ),
+    )
+
+
+def _is_read_only_bash_command(command: str) -> bool:
+    if not command:
+        return False
+
+    lowered = command.lower().strip()
+    forbidden_tokens = [
+        ">",
+        "<",
+        "&&",
+        "||",
+        ";",
+        "`",
+        "$(",
+        "\n",
+        "\r",
+    ]
+    if any(token in lowered for token in forbidden_tokens):
+        return False
+
+    destructive_prefixes = [
+        "rm",
+        "rmdir",
+        "rd",
+        "del",
+        "erase",
+        "move",
+        "mv",
+        "copy",
+        "cp",
+        "ren",
+        "rename",
+        "attrib",
+        "icacls",
+        "chmod",
+        "chown",
+        "taskkill",
+        "kill",
+        "reg",
+        "format",
+        "curl",
+        "wget",
+        "powershell",
+        "pwsh",
+        "cmd",
+        "python",
+        "node",
+        "npm",
+        "pnpm",
+        "yarn",
+        "uv",
+        "pip",
+    ]
+    command_name = lowered.split(maxsplit=1)[0]
+    if command_name in destructive_prefixes:
+        return False
+
+    read_only_prefixes = [
+        "dir",
+        "ls",
+        "tree",
+        "type",
+        "cat",
+        "head",
+        "tail",
+        "more",
+        "find",
+        "findstr",
+        "grep",
+        "rg",
+        "where",
+        "which",
+        "whoami",
+        "pwd",
+        "echo",
+        "date",
+        "git status",
+        "git log",
+        "git diff",
+        "git show",
+        "git branch",
+        "git remote",
+        "git ls-files",
+        "git grep",
+    ]
+    return any(lowered == prefix or lowered.startswith(f"{prefix} ") for prefix in read_only_prefixes)
 
 
 def _api_type_for_provider(provider: str, model: str) -> str:

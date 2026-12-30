@@ -41,8 +41,8 @@ class RepoService:
             repo_url = f"https://github.com/{owner}/{repo}.git"
         else:
             parsed = urlparse(repo_input)
-            if parsed.scheme not in {"https", "http"} or parsed.netloc.lower() != "github.com":
-                raise RepoUrlError("Only GitHub HTTPS URLs and owner/repo inputs are supported in v1.")
+            if parsed.scheme not in {"https", "http"} or parsed.netloc.lower() not in {"github.com", "zread.ai"}:
+                raise RepoUrlError("Only GitHub HTTPS URLs, zread.ai repo URLs, and owner/repo inputs are supported in v1.")
 
             parts = [part for part in parsed.path.split("/") if part]
             if len(parts) < 2:
@@ -50,7 +50,7 @@ class RepoService:
 
             owner = parts[0]
             repo = parts[1].removesuffix(".git")
-            host = parsed.netloc.lower()
+            host = "github.com"
             repo_url = f"https://github.com/{owner}/{repo}.git"
 
             if len(parts) >= 4 and parts[2] == "tree" and not parsed_branch:
@@ -134,6 +134,13 @@ def _run_command_output(command: list[str], cwd: Path) -> str:
 
 
 def _remove_tree(path: Path) -> None:
+    import os
     import shutil
+    import stat
 
-    shutil.rmtree(path)
+    def make_writable_and_retry(function, item_path, exc_info) -> None:
+        del exc_info
+        os.chmod(item_path, stat.S_IWRITE)
+        function(item_path)
+
+    shutil.rmtree(path, onerror=make_writable_and_retry)
